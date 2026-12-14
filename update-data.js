@@ -10,6 +10,7 @@ const API_URL = "http://apis.data.go.kr/B551182/nonPaymentDamtInfoService/getNon
 const FETCH_TIMEOUT_MS = 60000;   // 한 페이지 요청 타임아웃
 const MAX_ATTEMPTS = 4;           // 재시도 포함 총 시도 횟수 (HIRA는 동시 요청 폭주 시 ResourceLimitException을 자주 냅니다)
 const RETRY_BASE_MS = 5000;       // 5s, 10s, 20s 백오프
+const RECOVERY_DELAYS_MS = [90000, 240000]; // HIRA 연결 풀 회복 대기: 90초, 4분
 
 // Mapping standard HIRA item codes (brdId)
 const TARGET_ITEMS = [
@@ -60,7 +61,7 @@ async function fetchPage(params, label) {
     }
 
     if (attempt < MAX_ATTEMPTS) {
-      const waitMs = RETRY_BASE_MS * Math.pow(2, attempt - 1);
+      const waitMs = RETRY_BASE_MS * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 2000);
       console.log(`   ↻ ${label} 응답 실패(${lastError}) — ${waitMs / 1000}초 후 재시도 (${attempt}/${MAX_ATTEMPTS})`);
       await sleep(waitMs);
     }
@@ -168,28 +169,44 @@ async function updateData() {
   const updatedData = [];
   const countByItem = {};
   let globalId = 1;
-  const failedItems = [];
+  const byItem = new Map();
+  const failures = new Map();
+  let pending = [...TARGET_ITEMS];
 
-  for (const target of TARGET_ITEMS) {
-    console.log(`📡 HIRA API 호출 중: [${target.displayName}] 코드 = ${target.brdId}`);
-
-    const { data: allItems, header, error } = await collectItem(target);
-
-    if (error) {
-      console.log(`⚠️ [${target.displayName}] API 호출이 재시도 후에도 실패했습니다: ${error}`);
-      failedItems.push(target.displayName);
-      continue;
+  // Keep complete categories from this run. Retry only missing categories after a cooldown.
+  for (let round = 0; pending.length && round <= RECOVERY_DELAYS_MS.length; round++) {
+    if (round > 0) {
+      const waitMs = RECOVERY_DELAYS_MS[round - 1] + Math.floor(Math.random() * 5000);
+      console.log(`HIRA 회복 대기 ${Math.ceil(waitMs / 1000)}초, 미수집 항목 ${pending.length}개만 재시도 (${round}/${RECOVERY_DELAYS_MS.length})`);
+      await sleep(waitMs);
     }
 
-    if (allItems.length === 0) {
-      console.log(`⚠️ 주의: [${target.displayName}]에 해당하는 API 데이터가 없습니다.`);
-      if (header) {
-        console.log(`   → API 응답 헤더: resultCode=${header.resultCode}, resultMsg=${header.resultMsg}`);
+    const nextPending = [];
+    for (const target of pending) {
+      console.log(`📡 HIRA API 호출 중: [${target.displayName}] 코드 = ${target.brdId}`);
+      const { data, header, error } = await collectItem(target);
+      if (error || data.length === 0) {
+        const reason = error || (header ? `데이터 없음 (resultCode=${header.resultCode})` : '데이터 없음');
+        failures.set(target.itemCode, reason);
+        console.warn(`⚠️ [${target.displayName}] 수집 실패: ${reason}`);
+        nextPending.push(target);
+        continue;
       }
-      failedItems.push(target.displayName);
-      continue;
+      byItem.set(target.itemCode, data);
+      failures.delete(target.itemCode);
     }
+    pending = nextPending;
+  }
 
+  if (pending.length) {
+    console.error(`❌ 오류: 다음 항목을 가져오지 못했습니다 → ${pending.map(t => `${t.displayName}: ${failures.get(t.itemCode)}`).join(', ')}`);
+    console.error("❌ 부분 데이터로 기존 data.json을 덮어쓰지 않고 중단합니다. (기존 데이터 유지)");
+    process.exit(1);
+  }
+
+  // Preserve the canonical item order even when a category is recovered out of order.
+  for (const target of TARGET_ITEMS) {
+    const allItems = byItem.get(target.itemCode);
     console.log(`✅ [${target.displayName}] 파싱 성공: 총 ${allItems.length}개 데이터 확보`);
 
     allItems.forEach(apiItem => {
@@ -224,14 +241,6 @@ async function updateData() {
         countByItem[target.itemCode] = (countByItem[target.itemCode] || 0) + 1;
       }
     });
-  }
-
-  // 한 항목이라도 실패하면 부분 데이터로 덮어쓰지 않습니다.
-  // (예전에는 항목 하나가 통째로 빠져도 총량 50%만 넘으면 통과해, 해당 항목이 사이트에서 조용히 사라졌습니다)
-  if (failedItems.length > 0) {
-    console.error(`❌ 오류: 다음 항목을 가져오지 못했습니다 → ${failedItems.join(', ')}`);
-    console.error("❌ 부분 데이터로 기존 data.json을 덮어쓰지 않고 중단합니다. (기존 데이터 유지)");
-    process.exit(1);
   }
 
   // 항목별 급감 가드: 기존 대비 50% 미만이면 실패 처리
